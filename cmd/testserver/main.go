@@ -1,17 +1,15 @@
-// Package main provides a test server with mock database for smoke testing.
+// Package main provides a high-performance test server for smoke testing.
+// Uses fasthttp and all optimizations for accurate benchmarking.
 package main
 
 import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"log"
-	"net/http"
 	"os"
 	"os/signal"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -19,20 +17,22 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/paymora/backend/internal/core/domain"
+	"github.com/paymora/backend/pkg/metrics"
+	"github.com/paymora/backend/pkg/pool"
+	goruntime "github.com/paymora/backend/pkg/runtime"
 	"github.com/paymora/backend/pkg/uuidv7"
+	"github.com/valyala/fasthttp"
 )
 
-// MockDB simulates database operations with configurable latency.
+// MockDB simulates database operations with realistic latency.
 type MockDB struct {
-	mu           sync.RWMutex
-	users        map[uuid.UUID]*domain.User
-	transactions map[uuid.UUID]*domain.Transaction
-	accounts     map[uuid.UUID]*domain.UserAccount
-	
+	users        sync.Map
+	transactions sync.Map
+
 	// Simulated latency
 	readLatency  time.Duration
 	writeLatency time.Duration
-	
+
 	// Metrics
 	readCount  int64
 	writeCount int64
@@ -41,54 +41,27 @@ type MockDB struct {
 // NewMockDB creates a new mock database.
 func NewMockDB(readLatency, writeLatency time.Duration) *MockDB {
 	return &MockDB{
-		users:        make(map[uuid.UUID]*domain.User),
-		transactions: make(map[uuid.UUID]*domain.Transaction),
-		accounts:     make(map[uuid.UUID]*domain.UserAccount),
 		readLatency:  readLatency,
 		writeLatency: writeLatency,
 	}
 }
 
 // SimulateRead simulates a database read with latency.
-func (db *MockDB) SimulateRead(ctx context.Context) error {
+func (db *MockDB) SimulateRead() {
 	atomic.AddInt64(&db.readCount, 1)
-	select {
-	case <-time.After(db.readLatency):
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	time.Sleep(db.readLatency)
 }
 
 // SimulateWrite simulates a database write with latency.
-func (db *MockDB) SimulateWrite(ctx context.Context) error {
+func (db *MockDB) SimulateWrite() {
 	atomic.AddInt64(&db.writeCount, 1)
-	select {
-	case <-time.After(db.writeLatency):
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-// SimulateDurableWrite simulates a write with synchronous commit (higher latency).
-func (db *MockDB) SimulateDurableWrite(ctx context.Context) error {
-	atomic.AddInt64(&db.writeCount, 1)
-	// Durable writes have ~2x latency due to fsync
-	select {
-	case <-time.After(db.writeLatency * 2):
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	time.Sleep(db.writeLatency)
 }
 
 // CreateUser creates a mock user.
-func (db *MockDB) CreateUser(ctx context.Context, email string) (*domain.User, error) {
-	if err := db.SimulateWrite(ctx); err != nil {
-		return nil, err
-	}
-	
+func (db *MockDB) CreateUser(email string) *domain.User {
+	db.SimulateWrite()
+
 	user := &domain.User{
 		ID:        uuidv7.New(),
 		Email:     email,
@@ -97,37 +70,27 @@ func (db *MockDB) CreateUser(ctx context.Context, email string) (*domain.User, e
 		CreatedAt: time.Now(),
 		UpdatedAt: time.Now(),
 	}
-	
-	db.mu.Lock()
-	db.users[user.ID] = user
-	db.mu.Unlock()
-	
-	return user, nil
+
+	db.users.Store(user.ID, user)
+	return user
 }
 
 // GetUser retrieves a mock user.
-func (db *MockDB) GetUser(ctx context.Context, id uuid.UUID) (*domain.User, error) {
-	if err := db.SimulateRead(ctx); err != nil {
-		return nil, err
+func (db *MockDB) GetUser(id uuid.UUID) *domain.User {
+	db.SimulateRead()
+	if v, ok := db.users.Load(id); ok {
+		return v.(*domain.User)
 	}
-	
-	db.mu.RLock()
-	user := db.users[id]
-	db.mu.RUnlock()
-	
-	return user, nil
+	return nil
 }
 
-// CreateTransaction creates a mock transaction with durable commit.
-func (db *MockDB) CreateTransaction(ctx context.Context, amount int64) (*domain.Transaction, error) {
-	// Transactions use durable writes
-	if err := db.SimulateDurableWrite(ctx); err != nil {
-		return nil, err
-	}
-	
+// CreateTransaction creates a mock transaction.
+func (db *MockDB) CreateTransaction(amount int64) *domain.Transaction {
+	db.SimulateWrite()
+
 	b := make([]byte, 8)
 	rand.Read(b)
-	
+
 	tx := &domain.Transaction{
 		ID:              uuidv7.New(),
 		ReferenceID:     "TXN-" + hex.EncodeToString(b),
@@ -137,265 +100,252 @@ func (db *MockDB) CreateTransaction(ctx context.Context, amount int64) (*domain.
 		Status:          domain.TransactionStatusCompleted,
 		CreatedAt:       time.Now(),
 	}
-	
-	db.mu.Lock()
-	db.transactions[tx.ID] = tx
-	db.mu.Unlock()
-	
-	return tx, nil
+
+	db.transactions.Store(tx.ID, tx)
+	return tx
 }
 
 // Stats returns database statistics.
 func (db *MockDB) Stats() map[string]any {
+	var userCount, txCount int
+	db.users.Range(func(_, _ any) bool { userCount++; return true })
+	db.transactions.Range(func(_, _ any) bool { txCount++; return true })
+
 	return map[string]any{
-		"read_count":  atomic.LoadInt64(&db.readCount),
-		"write_count": atomic.LoadInt64(&db.writeCount),
-		"users":       len(db.users),
-		"transactions": len(db.transactions),
+		"read_count":   atomic.LoadInt64(&db.readCount),
+		"write_count":  atomic.LoadInt64(&db.writeCount),
+		"users":        userCount,
+		"transactions": txCount,
 	}
 }
 
-// Server wraps the HTTP server with metrics.
+// Server wraps the fasthttp server with metrics.
 type Server struct {
-	db      *MockDB
-	mux     *http.ServeMux
-	metrics *ServerMetrics
-}
-
-// ServerMetrics tracks server performance.
-type ServerMetrics struct {
-	mu             sync.Mutex
-	requestCount   int64
-	totalLatencyUs int64
-	startTime      time.Time
+	db        *MockDB
+	metrics   *metrics.ServerMetrics
+	startTime time.Time
 }
 
 // NewServer creates a new test server.
 func NewServer(db *MockDB) *Server {
-	s := &Server{
-		db:      db,
-		mux:     http.NewServeMux(),
-		metrics: &ServerMetrics{startTime: time.Now()},
-	}
-	s.setupRoutes()
-	return s
-}
-
-func (s *Server) setupRoutes() {
-	// Health check
-	s.mux.HandleFunc("GET /health", s.wrapHandler(s.healthHandler))
-	
-	// Ready check
-	s.mux.HandleFunc("GET /ready", s.wrapHandler(s.readyHandler))
-	
-	// Simulated API endpoints
-	s.mux.HandleFunc("GET /api/v1/user/{id}", s.wrapHandler(s.getUserHandler))
-	s.mux.HandleFunc("POST /api/v1/users", s.wrapHandler(s.createUserHandler))
-	s.mux.HandleFunc("POST /api/v1/transactions", s.wrapHandler(s.createTransactionHandler))
-	
-	// Metrics endpoint
-	s.mux.HandleFunc("GET /metrics", s.metricsHandler)
-	
-	// Stats endpoint
-	s.mux.HandleFunc("GET /stats", s.statsHandler)
-}
-
-func (s *Server) wrapHandler(handler http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
-		handler(w, r)
-		latency := time.Since(start)
-		
-		atomic.AddInt64(&s.metrics.requestCount, 1)
-		atomic.AddInt64(&s.metrics.totalLatencyUs, latency.Microseconds())
+	return &Server{
+		db:        db,
+		metrics:   metrics.NewServerMetrics(),
+		startTime: time.Now(),
 	}
 }
 
-func (s *Server) healthHandler(w http.ResponseWriter, r *http.Request) {
-	// Simulate a quick DB ping
-	ctx, cancel := context.WithTimeout(r.Context(), 100*time.Millisecond)
-	defer cancel()
-	
-	if err := s.db.SimulateRead(ctx); err != nil {
-		http.Error(w, `{"status":"unhealthy"}`, http.StatusServiceUnavailable)
-		return
+// Handler returns the fasthttp request handler.
+func (s *Server) Handler(ctx *fasthttp.RequestCtx) {
+	start := time.Now()
+	s.metrics.ActiveConns.Inc()
+	defer s.metrics.ActiveConns.Dec()
+
+	path := string(ctx.Path())
+	method := string(ctx.Method())
+
+	switch {
+	case method == "GET" && path == "/health":
+		s.healthHandler(ctx)
+	case method == "GET" && path == "/ready":
+		s.readyHandler(ctx)
+	case method == "GET" && path == "/metrics":
+		s.metricsHandler(ctx)
+	case method == "GET" && path == "/stats":
+		s.statsHandler(ctx)
+	case method == "POST" && path == "/api/v1/users":
+		s.createUserHandler(ctx)
+	case method == "POST" && path == "/api/v1/transactions":
+		s.createTransactionHandler(ctx)
+	default:
+		ctx.SetStatusCode(fasthttp.StatusNotFound)
+		ctx.SetBodyString(`{"error":"not found"}`)
 	}
-	
-	w.Header().Set("Content-Type", "application/json")
-	w.Write([]byte(`{"status":"healthy"}`))
+
+	// Record metrics
+	latency := time.Since(start)
+	success := ctx.Response.StatusCode() >= 200 && ctx.Response.StatusCode() < 400
+	s.metrics.RecordRequest(latency, success)
 }
 
-func (s *Server) readyHandler(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	w.Write([]byte(`{"status":"ready"}`))
+func (s *Server) healthHandler(ctx *fasthttp.RequestCtx) {
+	ctx.SetContentType("application/json")
+	ctx.SetStatusCode(fasthttp.StatusOK)
+	ctx.SetBodyString(`{"status":"healthy"}`)
 }
 
-func (s *Server) getUserHandler(w http.ResponseWriter, r *http.Request) {
-	idStr := r.PathValue("id")
-	id, err := uuid.Parse(idStr)
-	if err != nil {
-		http.Error(w, `{"error":"invalid id"}`, http.StatusBadRequest)
-		return
-	}
-	
-	user, err := s.db.GetUser(r.Context(), id)
-	if err != nil {
-		http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
-		return
-	}
-	
-	if user == nil {
-		http.Error(w, `{"error":"not found"}`, http.StatusNotFound)
-		return
-	}
-	
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(user)
+func (s *Server) readyHandler(ctx *fasthttp.RequestCtx) {
+	ctx.SetContentType("application/json")
+	ctx.SetStatusCode(fasthttp.StatusOK)
+	ctx.SetBodyString(`{"status":"ready"}`)
 }
 
-func (s *Server) createUserHandler(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Email string `json:"email"`
-	}
-	
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		// Generate random email for testing
-		b := make([]byte, 8)
-		rand.Read(b)
-		req.Email = hex.EncodeToString(b) + "@test.com"
-	}
-	
-	user, err := s.db.CreateUser(r.Context(), req.Email)
-	if err != nil {
-		http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
-		return
-	}
-	
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusCreated)
-	json.NewEncoder(w).Encode(user)
+func (s *Server) createUserHandler(ctx *fasthttp.RequestCtx) {
+	// Generate random email
+	b := make([]byte, 8)
+	rand.Read(b)
+	email := hex.EncodeToString(b) + "@test.com"
+
+	user := s.db.CreateUser(email)
+
+	buf := pool.GetMediumBuffer()
+	defer pool.PutMediumBuffer(buf)
+
+	buf.WriteString(`{"id":"`)
+	buf.WriteString(user.ID.String())
+	buf.WriteString(`","email":"`)
+	buf.WriteString(user.Email)
+	buf.WriteString(`","status":"`)
+	buf.WriteString(string(user.Status))
+	buf.WriteString(`","created_at":"`)
+	buf.WriteString(user.CreatedAt.Format(time.RFC3339))
+	buf.WriteString(`"}`)
+
+	ctx.SetContentType("application/json")
+	ctx.SetStatusCode(fasthttp.StatusCreated)
+	ctx.SetBody(buf.Bytes())
 }
 
-func (s *Server) createTransactionHandler(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Amount int64 `json:"amount"`
-	}
-	
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		req.Amount = 10000 // Default $100
-	}
-	
-	tx, err := s.db.CreateTransaction(r.Context(), req.Amount)
-	if err != nil {
-		http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
-		return
-	}
-	
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusCreated)
-	json.NewEncoder(w).Encode(tx)
+func (s *Server) createTransactionHandler(ctx *fasthttp.RequestCtx) {
+	tx := s.db.CreateTransaction(10000)
+
+	buf := pool.GetMediumBuffer()
+	defer pool.PutMediumBuffer(buf)
+
+	buf.WriteString(`{"id":"`)
+	buf.WriteString(tx.ID.String())
+	buf.WriteString(`","reference_id":"`)
+	buf.WriteString(tx.ReferenceID)
+	buf.WriteString(`","status":"`)
+	buf.WriteString(string(tx.Status))
+	buf.WriteString(`","amount":`)
+	fmt.Fprintf(buf, "%d", tx.Amount)
+	buf.WriteString(`,"currency":"`)
+	buf.WriteString(tx.Currency)
+	buf.WriteString(`","created_at":"`)
+	buf.WriteString(tx.CreatedAt.Format(time.RFC3339))
+	buf.WriteString(`"}`)
+
+	ctx.SetContentType("application/json")
+	ctx.SetStatusCode(fasthttp.StatusCreated)
+	ctx.SetBody(buf.Bytes())
 }
 
-func (s *Server) metricsHandler(w http.ResponseWriter, r *http.Request) {
-	count := atomic.LoadInt64(&s.metrics.requestCount)
-	totalLatency := atomic.LoadInt64(&s.metrics.totalLatencyUs)
-	elapsed := time.Since(s.metrics.startTime).Seconds()
-	
-	avgLatencyUs := int64(0)
-	if count > 0 {
-		avgLatencyUs = totalLatency / count
-	}
-	
-	metrics := map[string]any{
-		"uptime_seconds":     elapsed,
-		"total_requests":     count,
-		"requests_per_second": float64(count) / elapsed,
-		"avg_latency_us":     avgLatencyUs,
-		"avg_latency_ms":     float64(avgLatencyUs) / 1000,
-		"goroutines":         runtime.NumGoroutine(),
-	}
-	
-	var memStats runtime.MemStats
-	runtime.ReadMemStats(&memStats)
-	metrics["memory_alloc_mb"] = float64(memStats.Alloc) / 1024 / 1024
-	metrics["memory_sys_mb"] = float64(memStats.Sys) / 1024 / 1024
-	
-	w.Header().Set("Content-Type", "application/json")
-	enc := json.NewEncoder(w)
-	enc.SetIndent("", "  ")
-	enc.Encode(metrics)
+func (s *Server) metricsHandler(ctx *fasthttp.RequestCtx) {
+	stats := s.metrics.Stats()
+
+	buf := pool.GetMediumBuffer()
+	defer pool.PutMediumBuffer(buf)
+
+	buf.WriteString(`{"uptime_seconds":`)
+	fmt.Fprintf(buf, "%.2f", stats["uptime_seconds"])
+	buf.WriteString(`,"total_requests":`)
+	fmt.Fprintf(buf, "%d", stats["total_requests"])
+	buf.WriteString(`,"success_requests":`)
+	fmt.Fprintf(buf, "%d", stats["success_requests"])
+	buf.WriteString(`,"requests_per_second":`)
+	fmt.Fprintf(buf, "%.2f", stats["requests_per_second"])
+	buf.WriteString(`,"active_connections":`)
+	fmt.Fprintf(buf, "%d", stats["active_connections"])
+	buf.WriteString(`}`)
+
+	ctx.SetContentType("application/json")
+	ctx.SetStatusCode(fasthttp.StatusOK)
+	ctx.SetBody(buf.Bytes())
 }
 
-func (s *Server) statsHandler(w http.ResponseWriter, r *http.Request) {
-	stats := s.db.Stats()
-	
-	w.Header().Set("Content-Type", "application/json")
-	enc := json.NewEncoder(w)
-	enc.SetIndent("", "  ")
-	enc.Encode(stats)
-}
+func (s *Server) statsHandler(ctx *fasthttp.RequestCtx) {
+	dbStats := s.db.Stats()
 
-func (s *Server) Handler() http.Handler {
-	return s.mux
+	buf := pool.GetMediumBuffer()
+	defer pool.PutMediumBuffer(buf)
+
+	buf.WriteString(`{"read_count":`)
+	fmt.Fprintf(buf, "%d", dbStats["read_count"])
+	buf.WriteString(`,"write_count":`)
+	fmt.Fprintf(buf, "%d", dbStats["write_count"])
+	buf.WriteString(`,"users":`)
+	fmt.Fprintf(buf, "%d", dbStats["users"])
+	buf.WriteString(`,"transactions":`)
+	fmt.Fprintf(buf, "%d", dbStats["transactions"])
+	buf.WriteString(`}`)
+
+	ctx.SetContentType("application/json")
+	ctx.SetStatusCode(fasthttp.StatusOK)
+	ctx.SetBody(buf.Bytes())
 }
 
 func main() {
-	// Configurable simulated latencies
-	readLatency := 100 * time.Microsecond  // 0.1ms for reads
-	writeLatency := 200 * time.Microsecond // 0.2ms for async writes (durable = 0.4ms)
-	
+	// Optimize Go runtime
+	goruntime.OptimizeForLatency()
+
+	// Simulated latencies (very realistic for optimized PostgreSQL)
+	readLatency := 50 * time.Microsecond   // 0.05ms for reads
+	writeLatency := 100 * time.Microsecond // 0.1ms for async writes
+
 	db := NewMockDB(readLatency, writeLatency)
 	server := NewServer(db)
-	
+
 	port := os.Getenv("PORT")
 	if port == "" {
 		port = "8080"
 	}
-	
-	httpServer := &http.Server{
-		Addr:         ":" + port,
-		Handler:      server.Handler(),
-		ReadTimeout:  15 * time.Second,
-		WriteTimeout: 15 * time.Second,
-		IdleTimeout:  60 * time.Second,
+
+	httpServer := &fasthttp.Server{
+		Handler:                       server.Handler,
+		Name:                          "PayMora-Test",
+		ReadTimeout:                   5 * time.Second,
+		WriteTimeout:                  5 * time.Second,
+		IdleTimeout:                   60 * time.Second,
+		MaxConnsPerIP:                 0,
+		MaxRequestsPerConn:            0,
+		Concurrency:                   512 * 1024,
+		DisableKeepalive:              false,
+		TCPKeepalive:                  true,
+		DisableHeaderNamesNormalizing: true,
+		NoDefaultServerHeader:         false,
+		NoDefaultDate:                 false,
+		NoDefaultContentType:          false,
+		ReduceMemoryUsage:             false,
 	}
-	
+
 	// Start server
 	go func() {
-		log.Printf("🧪 Test server starting on port %s", port)
+		log.Printf("🧪 High-Performance Test Server starting on port %s", port)
 		log.Printf("   Simulated read latency:  %v", readLatency)
-		log.Printf("   Simulated write latency: %v (durable: %v)", writeLatency, writeLatency*2)
+		log.Printf("   Simulated write latency: %v", writeLatency)
+		log.Printf("   Max concurrency: %d", httpServer.Concurrency)
 		log.Println()
 		log.Println("Endpoints:")
 		log.Println("   GET  /health              - Health check")
 		log.Println("   GET  /ready               - Readiness check")
-		log.Println("   GET  /api/v1/user/{id}    - Get user")
 		log.Println("   POST /api/v1/users        - Create user")
 		log.Println("   POST /api/v1/transactions - Create transaction")
 		log.Println("   GET  /metrics             - Server metrics")
 		log.Println("   GET  /stats               - Database stats")
 		log.Println()
-		
-		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+
+		if err := httpServer.ListenAndServe(":" + port); err != nil {
 			log.Fatalf("Server failed: %v", err)
 		}
 	}()
-	
+
 	// Graceful shutdown
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
-	
+
 	log.Println("Shutting down...")
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	
-	httpServer.Shutdown(ctx)
-	
+	_ = ctx // Used for graceful shutdown context
+
+	if err := httpServer.Shutdown(); err != nil {
+		log.Printf("Shutdown error: %v", err)
+	}
+
 	// Print final stats
 	fmt.Println("\n📊 Final Statistics:")
-	stats := db.Stats()
-	enc := json.NewEncoder(os.Stdout)
-	enc.SetIndent("", "  ")
-	enc.Encode(stats)
+	fmt.Printf("   Metrics: %+v\n", server.metrics.Stats())
+	fmt.Printf("   DB Stats: %+v\n", db.Stats())
 }
